@@ -462,7 +462,7 @@ async function buildEmployeeExportZip() {
   const csv = '\ufeff' + csvRows.map(row => row.map(value => '"' + String(value ?? '').replace(/"/g, '""') + '"').join(';')).join('\r\n');
   entries.unshift({ name: 'Сводный список сотрудников.csv', data: csv });
   entries.unshift({ name: 'README.txt', data: 'Резервная копия базы сотрудников КУТ — ЖК «Олокон».\r\nСодержит записи всех сотрудников, фото, паспортные документы и историю подтверждения.\r\nОригинальная база при экспорте не изменяется. Архив содержит персональные данные — храните его в защищённом месте.\r\n' });
-  manifest.files = entries.length;
+  manifest.files = entries.length + 1;
   entries.unshift({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) });
   return makeZip(entries);
 }
