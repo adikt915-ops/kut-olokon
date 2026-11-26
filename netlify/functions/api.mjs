@@ -339,6 +339,134 @@ function attachmentName(name) {
   const safeAscii = String(name || 'document').replace(/[^\x20-\x7E]/g, '_').replace(/["\\;]/g, '_').slice(0, 100) || 'document';
   return `attachment; filename="${safeAscii}"; filename*=UTF-8''${encodeURIComponent(String(name || 'document'))}`;
 }
+
+function zipCrc32(buffer) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buffer.length; i++) {
+    crc ^= buffer[i];
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+function zipDosDate(date = new Date()) {
+  const year = Math.max(1980, date.getFullYear());
+  return { time: (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2),
+    date: ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate() };
+}
+function makeZip(entries) {
+  const localParts = [], centralParts = [];
+  let offset = 0;
+  const dos = zipDosDate();
+  for (const entry of entries) {
+    const name = Buffer.from(entry.name, 'utf8');
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(String(entry.data), 'utf8');
+    if (name.length > 65535 || data.length > 0xffffffff) throw new Error('Файл в архиве слишком большой для ZIP.');
+    const crc = zipCrc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8); local.writeUInt16LE(dos.time, 10); local.writeUInt16LE(dos.date, 12);
+    local.writeUInt32LE(crc, 14); local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26); local.writeUInt16LE(0, 28);
+    localParts.push(local, name, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8); central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(dos.time, 12); central.writeUInt16LE(dos.date, 14);
+    central.writeUInt32LE(crc, 16); central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28); central.writeUInt16LE(0, 30); central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34); central.writeUInt16LE(0, 36); central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, name);
+    offset += local.length + name.length + data.length;
+  }
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(0, 4); end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(centralSize, 12); end.writeUInt32LE(offset, 16); end.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, ...centralParts, end]);
+}
+function exportSafeName(value) {
+  return String(value || 'Сотрудник').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/g, '').trim().slice(0, 90) || 'Сотрудник';
+}
+function exportExt(mime, name) {
+  const byMime = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'application/pdf': '.pdf' };
+  if (byMime[mime]) return byMime[mime];
+  const match = String(name || '').match(/\.[a-zA-Z0-9]{1,8}$/);
+  return match ? match[0].toLowerCase() : '.bin';
+}
+async function buildEmployeeExportZip() {
+  const db = await database();
+  const employeeRows = await db.query(`
+    SELECT e.*, creator.username AS created_by_username,
+      approver.username AS approved_by_username, rejecter.username AS rejected_by_username
+    FROM employees e
+    LEFT JOIN users creator ON creator.id=e.created_by
+    LEFT JOIN users approver ON approver.id=e.approved_by
+    LEFT JOIN users rejecter ON rejecter.id=e.rejected_by
+    ORDER BY e.created_at, e.id
+  `);
+  const docRows = await db.query('SELECT id,employee_id,storage_key,original_name,mime_type,byte_size,created_at FROM documents ORDER BY created_at,id');
+  const eventRows = await db.query(`
+    SELECT ev.employee_id, ev.actor_id, u.username AS actor_username, ev.action, ev.comment, ev.created_at
+    FROM approval_events ev LEFT JOIN users u ON u.id=ev.actor_id
+    ORDER BY ev.created_at, ev.id
+  `);
+  const docsByEmployee = new Map(), eventsByEmployee = new Map();
+  for (const doc of docRows.rows) {
+    const key = String(doc.employee_id);
+    if (!docsByEmployee.has(key)) docsByEmployee.set(key, []);
+    docsByEmployee.get(key).push(doc);
+  }
+  for (const event of eventRows.rows) {
+    const key = String(event.employee_id);
+    if (!eventsByEmployee.has(key)) eventsByEmployee.set(key, []);
+    eventsByEmployee.get(key).push(event);
+  }
+  const entries = [];
+  const manifest = { format: 'KUT employee database backup', generatedAt: new Date().toISOString(),
+    employees: employeeRows.rows.length, photos: 0, passportFiles: 0, files: 0, missingFiles: [] };
+  const csvRows = [['Папка','ФИО','Номер пропуска','Организация','Должность','Номер паспорта','Дата рождения','Срок действия','Статус','Дата создания']];
+  for (const row of employeeRows.rows) {
+    const data = decryptJson(row.data_enc);
+    const id = String(row.id);
+    const display = [data.surname, data.given, data.middle].filter(Boolean).join(' ') || data.fio || 'Сотрудник';
+    const folder = exportSafeName(display) + '_' + exportSafeName(data.num || id.slice(0, 8));
+    const base = 'Сотрудники/' + folder + '/';
+    const docs = docsByEmployee.get(id) || [];
+    const employee = { ...data, id, createdAt: iso(row.created_at), createdBy: String(row.created_by),
+      createdByName: row.created_by_username || '', approvalStatus: row.approval_status || 'pending',
+      approvedBy: row.approved_by ? String(row.approved_by) : null, approvedByName: row.approved_by_username || '',
+      approvedAt: iso(row.approved_at), rejectedBy: row.rejected_by ? String(row.rejected_by) : null,
+      rejectedByName: row.rejected_by_username || '', rejectedAt: iso(row.rejected_at),
+      rejectionReason: row.rejection_reason || '', passportFiles: docs.map(d => ({ id: d.id,
+        name: d.original_name, mime: d.mime_type, size: Number(d.byte_size), createdAt: iso(d.created_at) })),
+      approvalHistory: (eventsByEmployee.get(id) || []).map(ev => ({ actorId: String(ev.actor_id),
+        actorUsername: ev.actor_username || '', action: ev.action, comment: ev.comment || '', createdAt: iso(ev.created_at) })) };
+    entries.push({ name: base + 'Данные сотрудника.json', data: JSON.stringify(employee, null, 2) });
+    if (row.photo_key) {
+      const photo = await readEncryptedBlob(row.photo_key);
+      if (!photo) throw new Error('Не найден файл фотографии сотрудника: ' + display + '. Архив не создан, исходная база не изменена.');
+      entries.push({ name: base + 'Фото' + exportExt(data.photoMime, 'photo'), data: photo });
+      manifest.photos++;
+    }
+    for (let n = 0; n < docs.length; n++) {
+      const doc = docs[n];
+      const bytes = await readEncryptedBlob(doc.storage_key);
+      if (!bytes) throw new Error('Не найден паспортный файл сотрудника: ' + display + ' / ' + doc.original_name + '. Архив не создан, исходная база не изменена.');
+      entries.push({ name: base + 'Паспортные документы/' + String(n + 1).padStart(2, '0') + '_' + exportSafeName(doc.original_name) + exportExt(doc.mime_type, doc.original_name), data: bytes });
+      manifest.passportFiles++;
+    }
+    csvRows.push([folder, display, data.num || '', data.dept || '', data.job || '', data.docNo || '', data.birthDate || '', data.expiryDate || '', employee.approvalStatus, employee.createdAt]);
+  }
+  const csv = '\ufeff' + csvRows.map(row => row.map(value => '"' + String(value ?? '').replace(/"/g, '""') + '"').join(';')).join('\r\n');
+  entries.unshift({ name: 'Сводный список сотрудников.csv', data: csv });
+  entries.unshift({ name: 'README.txt', data: 'Резервная копия базы сотрудников КУТ — ЖК «Олокон».\r\nСодержит записи всех сотрудников, фото, паспортные документы и историю подтверждения.\r\nОригинальная база при экспорте не изменяется. Архив содержит персональные данные — храните его в защищённом месте.\r\n' });
+  manifest.files = entries.length;
+  entries.unshift({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) });
+  return makeZip(entries);
+}
+
 async function route(req, user, pathname) {
   const method = req.method.toUpperCase();
   const parts = pathname.split('/').filter(Boolean).map(part => decodeURIComponent(part));
@@ -411,6 +539,20 @@ async function route(req, user, pathname) {
 
   if (!user) return json({ error: 'Требуется вход в систему.' }, 401);
   if (routePath === '/me' && method === 'GET') return json({ user });
+
+  if (routePath === '/export.zip' && method === 'GET') {
+    if (!requireAdmin(user)) return json({ error: 'Экспорт базы доступен только администратору.' }, 403);
+    const archive = await buildEmployeeExportZip();
+    const filename = 'KUT_employee_database_' + new Date().toISOString().slice(0, 10) + '.zip';
+    return new Response(archive, { status: 200, headers: {
+      'Content-Type': 'application/zip',
+      'Content-Length': String(archive.length),
+      'Content-Disposition': 'attachment; filename="' + filename + '"',
+      'Cache-Control': 'private, no-store, max-age=0',
+      'Pragma': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    }});
+  }
 
   if (routePath === '/employees' && method === 'GET') {
     return json({ employees: await listEmployees(user), user });
