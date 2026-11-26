@@ -75,7 +75,7 @@ button{border:0;border-radius:7px;padding:10px 13px;background:var(--blue);color
 <div class="staff-search"><label for="staffSearch">Поиск сотрудников</label><input id="staffSearch" type="search" placeholder="№ пропуска, фамилия и инициалы, отдел или должность" autocomplete="off"><small>Поиск выполняется по всей общей базе сотрудников.</small></div>
 <div class="stafflist"><strong>Добавленные сотрудники: <span id="staffCount">0</span></strong><div id="staffList"></div></div>
 </section>
-<section class="panel"><div class="previewhead"><div><h2>Предпросмотр пропусков</h2><div class="small" id="count">Добавлено: 0 · видно 10 мест</div></div><div class="actions screen-only"><button class="green" id="printBtn">Печать А4</button><button class="danger" id="resetBtn" style="display:none">Удалить все</button></div></div>
+<section class="panel"><div class="previewhead"><div><h2>Предпросмотр пропусков</h2><div class="small" id="count">Добавлено: 0 · видно 10 мест</div></div><div class="actions screen-only"><button class="green" id="printBtn">Печать А4</button><button class="secondary" id="exportBtn" style="display:none">Экспорт базы ZIP</button><button class="danger" id="resetBtn" style="display:none">Удалить все</button></div></div>
 <div id="cards" class="cards"><div class="empty">Загружаю записи общей базы...</div></div></section>
 </div></div>
 <script>
@@ -230,6 +230,20 @@ $('addBtn').addEventListener('click',async()=>{
  $('addBtn').disabled=true;$('addBtn').textContent='Сохраняю в общей базе...';
  try{if(editingId){await api('/api/employees/'+encodeURIComponent(editingId),{method:'PUT',body:fd})}else{await api('/api/employees',{method:'POST',body:fd})}clearForm();await loadEmployees();setStatus(editingId?'Исправления сохранены. Запись снова ожидает подтверждения другого сотрудника.':'Запись и паспортные документы сохранены. Пропуск ожидает подтверждения другого сотрудника и пока не попадёт в печать.',false)}catch(e){alert(e.message);setStatus(e.message,true)}finally{$('addBtn').disabled=false;if(!$('editingId').value)$('addBtn').textContent='Добавить пропуск'}
 });
+$('exportBtn').addEventListener('click',async()=>{
+ const btn=$('exportBtn');btn.disabled=true;btn.textContent='Создаю ZIP...';
+ try{
+  const response=await fetch('/api/export.zip',{credentials:'same-origin',headers:{'X-Requested-With':'XMLHttpRequest'}});
+  if(response.status===401){location.href='/login';throw new Error('Сеанс закончился. Войдите снова.')}
+  if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'Не удалось создать архив.')}
+  const blob=await response.blob();
+  const url=URL.createObjectURL(blob);
+  const link=document.createElement('a');link.href=url;link.download='KUT_employee_database_'+new Date().toISOString().slice(0,10)+'.zip';
+  document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+  setStatus('ZIP-архив базы сотрудников создан и скачивается. Исходные данные не изменены.',false);
+ }catch(e){alert(e.message);setStatus(e.message,true)}
+ finally{btn.disabled=false;btn.textContent='Экспорт базы ZIP'}
+});
 $('printBtn').addEventListener('click',()=>{
  const printed=getPrintedIds();
  const printable=entries.filter(x=>x.approvalStatus==='approved'&&!printed.has(String(x.id)));
@@ -249,6 +263,6 @@ $('logoutBtn').addEventListener('click',async()=>{try{await api('/api/logout',{m
 $('usersToggle').addEventListener('click',async()=>{const panel=$('usersPanel');panel.classList.toggle('open');if(panel.classList.contains('open'))await loadUsers()});
 async function loadUsers(){try{const data=await api('/api/users');$('usersList').innerHTML=(data.users||[]).map(u=>`<div class="user-row"><span><strong>${esc(u.username)}</strong> · ${u.role==='admin'?'Администратор':'Оператор'} · ${u.active?'активен':'отключён'}</span>${u.id!==currentUser.id?`<button class="danger" data-user-del="${u.id}">Удалить доступ</button>`:''}</div>`).join('');$('usersList').querySelectorAll('[data-user-del]').forEach(b=>b.addEventListener('click',async()=>{if(!confirm('Удалить эту учётную запись?'))return;try{await api('/api/users/'+b.dataset.userDel,{method:'DELETE'});await loadUsers()}catch(e){alert(e.message)}}))}catch(e){$('usersList').textContent=e.message}}
 $('userForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('/api/users',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username:$('newUsername').value.trim(),password:$('newPassword').value,role:$('newRole').value})});$('newUsername').value='';$('newPassword').value='';await loadUsers();alert('Доступ создан. Передайте логин и пароль сотруднику безопасным способом.')}catch(err){alert(err.message)}});
-async function start(){try{const me=await api('/api/me');currentUser=me.user;$('currentUser').textContent=`В системе: ${currentUser.username} (${currentUser.role==='admin'?'администратор':'оператор'})`;if(currentUser.role==='admin'){$('usersToggle').style.display='inline-block';$('resetBtn').style.display='inline-block'}await loadEmployees()}catch(e){if(!String(e.message).includes('Сеанс'))setStatus('Не удалось подключиться к серверной базе: '+e.message,true)}}
+async function start(){try{const me=await api('/api/me');currentUser=me.user;$('currentUser').textContent=`В системе: ${currentUser.username} (${currentUser.role==='admin'?'администратор':'оператор'})`;if(currentUser.role==='admin'){$('usersToggle').style.display='inline-block';$('resetBtn').style.display='inline-block';$('exportBtn').style.display='inline-block'}await loadEmployees()}catch(e){if(!String(e.message).includes('Сеанс'))setStatus('Не удалось подключиться к серверной базе: '+e.message,true)}}
 start();
 </script></body></html>
